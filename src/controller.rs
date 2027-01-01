@@ -1073,8 +1073,8 @@ impl Slot {
         let lp = self.left_press.update(la, b5 & p::BTN_TP_LT_CLICK != 0);
         let rp = self.right_press.update(ra, b4 & p::BTN_TP_RT_CLICK != 0);
 
-        let lm = self.left_pad.update(&profile.left_pad, lt_touch, lp, lx, ly);
-        let rm = self.right_pad.update(&profile.right_pad, rt_touch, rp, rx, ry);
+        let lm = self.left_pad.update(&profile.left_pad, lt_touch, &self.left_press, lx, ly);
+        let rm = self.right_pad.update(&profile.right_pad, rt_touch, &self.right_press, rx, ry);
         for (side, m, area, mode) in [("left", &lm, la, profile.left_pad.mode),
                                       ("right", &rm, ra, profile.right_pad.mode)] {
             if let Some(j) = m.jump {

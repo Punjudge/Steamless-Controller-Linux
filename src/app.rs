@@ -1020,6 +1020,21 @@ impl App {
             row(ui, "Click haptics", |ui| {
                 choice(ui, &format!("{id}_click_haptic"), &mut pad.click_haptic, &strengths);
             });
+            if matches!(pad.mode, PadMode::MousePointer | PadMode::ScrollWheel) {
+                row(ui, "Minimum movement", |ui| {
+                    ui.add(egui::Slider::new(&mut pad.motion.minimum_motion, 0..=PAD_MINIMUM_MOTION_MAX))
+                        .on_hover_text("Distance in trackpad units before movement is sent. 0 turns the filter off.");
+                });
+                row(ui, "Smoothing", |ui| {
+                    ui.checkbox(&mut pad.motion.smoothing, "Smooth movement");
+                });
+            }
+            if pad.mode == PadMode::MousePointer {
+                row(ui, "Click protection", |ui| {
+                    ui.add(egui::Slider::new(&mut pad.motion.click_guard_ms, 0..=PAD_CLICK_GUARD_MAX_MS).suffix(" ms"))
+                        .on_hover_text("Suppresses pointer movement briefly when pressing and releasing. You can drag once the window ends. 0 turns it off.");
+                });
+            }
             pad.mode
         };
         match mode {

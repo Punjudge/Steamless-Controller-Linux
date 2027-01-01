@@ -13,6 +13,8 @@ and start a new, empty **Unreleased** above it.
 
 * Set pointer, scroll and click feedback independently for each trackpad and
   profile. Each effect can also be turned off.
+* Filter small pointer and scroll movements, optionally smooth them, and keep
+  the pointer steady for a short time when pressing or releasing a trackpad.
 
 **Fixed**
 
