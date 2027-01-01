@@ -101,6 +101,7 @@ const SCROLL_SENSITIVITY: f32 = 0.02;
 #[derive(Default)]
 pub struct PressState {
     pub pressed: bool,
+    transition: bool,
     above: i32,
     below: i32,
 }
@@ -108,6 +109,8 @@ pub struct PressState {
 impl PressState {
     pub fn update(&mut self, area: u16, click_bit: bool) -> bool {
         let raw = area >= PAD_PRESS_AREA || click_bit;
+        // Includes the first candidate frame as well as the frame that confirms it.
+        self.transition = raw != self.pressed;
         if raw {
             self.above += 1;
             self.below = 0;
@@ -286,6 +289,52 @@ fn sector_dirs(sector: i32, diag: Diagonals) -> u8 {
     }
 }
 
+struct PadMotionFilter {
+    settings: PadMotionSettings,
+    filtered: (f32, f32),
+    anchor: (f32, f32),
+    last_sample: Instant,
+    guard_until: Option<Instant>,
+}
+
+impl PadMotionFilter {
+    fn new(settings: PadMotionSettings, pos: (f32, f32), now: Instant) -> Self {
+        Self { settings, filtered: pos, anchor: pos, last_sample: now, guard_until: None }
+    }
+
+    fn delta(&mut self, pos: (f32, f32), click_transition: bool, now: Instant) -> Option<(f32, f32)> {
+        if click_transition && self.settings.click_guard_ms != 0 {
+            self.guard_until = Some(now + Duration::from_millis(self.settings.click_guard_ms.into()));
+        }
+        let dt = now.duration_since(self.last_sample).as_secs_f32();
+        self.last_sample = now;
+        if self.guard_until.is_some_and(|until| now < until) {
+            self.filtered = pos;
+            self.anchor = pos;
+            return None;
+        }
+        self.filtered = if self.settings.smoothing {
+            // A short time constant keeps the response similar across report rates.
+            let alpha = dt / (0.008 + dt);
+            (
+                self.filtered.0 + alpha * (pos.0 - self.filtered.0),
+                self.filtered.1 + alpha * (pos.1 - self.filtered.1),
+            )
+        } else {
+            pos
+        };
+        let dx = self.filtered.0 - self.anchor.0;
+        let dy = self.filtered.1 - self.anchor.1;
+        // Keep the anchor until the net travel reaches the threshold. Slow
+        // movement adds up across frames, while back-and-forth jitter cancels.
+        if self.settings.minimum_motion != 0 && dx.hypot(dy) < self.settings.minimum_motion as f32 {
+            return Some((0.0, 0.0));
+        }
+        self.anchor = self.filtered;
+        Some((dx, dy))
+    }
+}
+
 pub struct TrackpadInput {
     mode: PadMode,
     diagonals: Diagonals,
@@ -293,6 +342,7 @@ pub struct TrackpadInput {
     prev: (i16, i16),
     rem: (f32, f32),
     scroll_rem: (f32, f32),
+    motion_filter: Option<PadMotionFilter>,
     dirs: u8,
     sector: i32,
     click_held: bool,
@@ -311,6 +361,7 @@ impl Default for TrackpadInput {
             prev: (0, 0),
             rem: (0.0, 0.0),
             scroll_rem: (0.0, 0.0),
+            motion_filter: None,
             dirs: 0,
             sector: -1,
             click_held: false,
@@ -401,27 +452,27 @@ impl TrackpadInput {
         self.dirs = sector_dirs(self.sector, self.diagonals);
     }
 
-    /// One frame. `touching` and `pressed` are already worked out; x/y are the
+    /// One frame. Touch and press state are already worked out; x/y are the
     /// pad's raw position (+Y up).
     pub fn update(
         &mut self,
         s: &PadSettings,
         touching: bool,
-        pressed: bool,
+        press: &PressState,
         x: i16,
         y: i16,
     ) -> DesktopMotion {
-        self.update_at(s, touching, pressed, x, y, std::time::Instant::now())
+        self.update_at(s, touching, press, x, y, Instant::now())
     }
 
     pub fn update_at(
         &mut self,
         s: &PadSettings,
         touching: bool,
-        pressed: bool,
+        press: &PressState,
         x: i16,
         y: i16,
-        now: std::time::Instant,
+        now: Instant,
     ) -> DesktopMotion {
         if s.mode != self.mode {
             self.mode = s.mode;
@@ -439,44 +490,64 @@ impl TrackpadInput {
         let mut out = DesktopMotion::default();
         let wants_movement = matches!(s.mode, PadMode::MousePointer | PadMode::ScrollWheel);
         if s.is_dpad() {
-            self.update_directions(pressed, x, y);
+            self.update_directions(press.pressed, x, y);
             return out;
         }
         if !wants_movement {
             return out;
         }
         let speed = s.speed.clamp(SCROLL_SPEED_MIN, SCROLL_SPEED_MAX) as f32 / 100.0;
-        if touching && self.touching {
+        let raw = if touching && self.touching {
             let dx = x as i32 - self.prev.0 as i32;
             let dy = y as i32 - self.prev.1 as i32;
             out.jump = self.note_jump(dx, dy, now);
-            if dx != 0 || dy != 0 {
-                if s.mode == PadMode::MousePointer {
-                    // Pad Y grows upward, screen Y grows downward.
-                    let sens = SENSITIVITY * speed;
-                    let fx = dx as f32 * sens + self.rem.0;
-                    let fy = -dy as f32 * sens + self.rem.1;
-                    let ix = fx.trunc();
-                    let iy = fy.trunc();
-                    self.rem = (fx - ix, fy - iy);
-                    out.dx = ix as i32;
-                    out.dy = iy as i32;
-                } else {
-                    let (mut sx, mut sy) = (dx, dy);
-                    if s.scroll_dir == ScrollDirection::Natural {
-                        sx = -sx;
-                        sy = -sy;
-                    }
-                    let scale = SCROLL_SENSITIVITY * speed * wheel_correction();
-                    let fy = sy as f32 * scale + self.scroll_rem.1;
-                    let fx = sx as f32 * scale + self.scroll_rem.0;
-                    let iy = fy.trunc();
-                    let ix = fx.trunc();
-                    self.scroll_rem = (fx - ix, fy - iy);
-                    out.wheel = iy as i32;
-                    out.hwheel = ix as i32;
-                }
+            (dx as f32, dy as f32)
+        } else {
+            (0.0, 0.0)
+        };
+        let mut motion = s.motion;
+        if s.mode != PadMode::MousePointer {
+            motion.click_guard_ms = 0;
+        }
+        let delta = if touching && motion != PadMotionSettings::default() {
+            let pos = (f32::from(x), f32::from(y));
+            if self.motion_filter.as_ref().is_none_or(|f| f.settings != motion) {
+                self.motion_filter = Some(PadMotionFilter::new(motion, pos, now));
+                self.rem = (0.0, 0.0);
+                self.scroll_rem = (0.0, 0.0);
             }
+            self.motion_filter.as_mut().unwrap().delta(pos, press.transition, now)
+        } else {
+            if self.motion_filter.take().is_some() {
+                self.rem = (0.0, 0.0);
+                self.scroll_rem = (0.0, 0.0);
+            }
+            Some(raw)
+        };
+        if let Some((dx, dy)) = delta.filter(|&(dx, dy)| dx != 0.0 || dy != 0.0) {
+            if s.mode == PadMode::MousePointer {
+                // Pad Y grows upward, screen Y grows downward.
+                let sens = SENSITIVITY * speed;
+                let fx = dx * sens + self.rem.0;
+                let fy = -dy * sens + self.rem.1;
+                let ix = fx.trunc();
+                let iy = fy.trunc();
+                self.rem = (fx - ix, fy - iy);
+                out.dx = ix as i32;
+                out.dy = iy as i32;
+            } else {
+                let direction = if s.scroll_dir == ScrollDirection::Natural { -1.0 } else { 1.0 };
+                let scale = SCROLL_SENSITIVITY * speed * wheel_correction();
+                let fy = (dy * direction) * scale + self.scroll_rem.1;
+                let fx = (dx * direction) * scale + self.scroll_rem.0;
+                let iy = fy.trunc();
+                let ix = fx.trunc();
+                self.scroll_rem = (fx - ix, fy - iy);
+                out.wheel = iy as i32;
+                out.hwheel = ix as i32;
+            }
+        } else if delta.is_none() {
+            self.rem = (0.0, 0.0);
         }
         if touching {
             self.prev = (x, y);
@@ -541,6 +612,12 @@ impl Default for PadHaptics {
 }
 
 impl PadHaptics {
+    pub fn clear_movement(&mut self, x: i16, y: i16) {
+        self.prev = (x, y);
+        self.accum = 0.0;
+        self.idle = 0;
+    }
+
     /// `tick_ok` asks the rate limiter whether a tick may go out now; it
     /// returns false when the previous waveform is still playing.
     #[allow(clippy::too_many_arguments)]
@@ -779,10 +856,11 @@ mod tests {
     fn dpad_ring() {
         let s = PadSettings { mode: PadMode::DirectionalPad, ..Default::default() };
         let mut p = TrackpadInput::default();
-        p.update(&s, true, true, 0, 20000);
+        let press = PressState { pressed: true, ..Default::default() };
+        p.update(&s, true, &press, 0, 20000);
         assert_eq!(p.directions(), DIR_UP);
         let mut c = TrackpadInput::default();
-        c.update(&s, true, true, 100, 100);
+        c.update(&s, true, &press, 100, 100);
         assert_eq!(c.directions(), 0);
         assert!(c.click_in_centre());
     }
@@ -797,17 +875,117 @@ mod tests {
         use std::time::{Duration, Instant};
         let s = PadSettings { mode: PadMode::MousePointer, ..PadSettings::default() };
         let mut t = TrackpadInput::default();
+        let press = PressState::default();
         let t0 = Instant::now();
-        assert!(t.update_at(&s, true, false, 0, 0, t0).jump.is_none());
-        assert!(t.update_at(&s, true, false, 5999, 0, t0 + Duration::from_millis(4)).jump.is_none());
-        let j = t.update_at(&s, true, false, 5999, 6000, t0 + Duration::from_millis(8)).jump.unwrap();
+        assert!(t.update_at(&s, true, &press, 0, 0, t0).jump.is_none());
+        assert!(t.update_at(&s, true, &press, 5999, 0, t0 + Duration::from_millis(4)).jump.is_none());
+        let j = t.update_at(&s, true, &press, 5999, 6000, t0 + Duration::from_millis(8)).jump.unwrap();
         assert_eq!((j.dx, j.dy, j.dist), (0, 6000, 6000.0));
         assert_eq!(j.since_ms, -1.0);
         // Within 3 s: counted, not logged.
-        assert!(t.update_at(&s, true, false, -1, 0, t0 + Duration::from_millis(12)).jump.is_none());
-        let j = t.update_at(&s, true, false, -1, 9000, t0 + Duration::from_millis(3020)).jump.unwrap();
+        assert!(t.update_at(&s, true, &press, -1, 0, t0 + Duration::from_millis(12)).jump.is_none());
+        let j = t.update_at(&s, true, &press, -1, 9000, t0 + Duration::from_millis(3020)).jump.unwrap();
         assert_eq!(j.dy, 9000);
         assert!((j.since_ms - 3008.0).abs() < 0.01, "{}", j.since_ms);
+    }
+
+    #[test]
+    fn pad_minimum_motion_carries_displacement_and_cancels_jitter() {
+        let mut settings = PadSettings {
+            mode: PadMode::MousePointer,
+            motion: PadMotionSettings { minimum_motion: 200, ..Default::default() },
+            ..Default::default()
+        };
+        let mut pad = TrackpadInput::default();
+        let press = PressState::default();
+        for x in [0, 50, 100, -15, 50, 100, 150] {
+            assert_eq!(pad.update(&settings, true, &press, x, 0).dx, 0);
+        }
+        assert_eq!(pad.update(&settings, true, &press, 200, 0).dx, 2);
+        assert_eq!(pad.update(&settings, true, &press, 250, 0).dx, 0);
+        settings.motion.minimum_motion = 100;
+        // Changing the active profile settings while touched starts a new anchor.
+        assert_eq!(pad.update(&settings, true, &press, 800, 0).dx, 0);
+        assert_eq!(pad.update(&settings, true, &press, 900, 0).dx, 1);
+        pad.update(&settings, false, &press, 0, 0);
+        assert_eq!(pad.update(&settings, true, &press, -800, 0).dx, 0);
+    }
+
+    #[test]
+    fn pad_smoothing_responds_to_the_first_step_without_a_tail_on_retouch() {
+        let settings = PadSettings {
+            mode: PadMode::MousePointer,
+            motion: PadMotionSettings { smoothing: true, ..Default::default() },
+            ..Default::default()
+        };
+        let mut pad = TrackpadInput::default();
+        let press = PressState::default();
+        let start = Instant::now();
+        let mut step = |ms, touching, x| {
+            pad.update_at(&settings, touching, &press, x, 0, start + Duration::from_millis(ms)).dx
+        };
+        assert_eq!(step(0, true, 0), 0);
+        assert_eq!(step(4, true, 900), 3);
+        assert!(step(8, true, 900) > 0);
+        assert_eq!(step(12, false, 0), 0);
+        assert_eq!(step(16, true, -500), 0);
+        assert_eq!(step(20, true, -500), 0);
+    }
+
+    #[test]
+    fn pad_click_guard_covers_both_edges_and_allows_held_drag() {
+        let settings = PadSettings {
+            mode: PadMode::MousePointer,
+            motion: PadMotionSettings { click_guard_ms: 20, ..Default::default() },
+            ..Default::default()
+        };
+        let mut pad = TrackpadInput::default();
+        let mut press = PressState::default();
+        let start = Instant::now();
+        let mut step = |ms, click_bit, x| {
+            let pressed = press.update(0, click_bit);
+            let dx = pad.update_at(&settings, true, &press, x, 0, start + Duration::from_millis(ms)).dx;
+            (pressed, dx)
+        };
+        assert_eq!(step(0, false, 0), (false, 0));
+        assert_eq!(step(4, true, 400), (false, 0));
+        assert_eq!(step(8, true, 800), (true, 0));
+        assert_eq!(step(20, true, 1000), (true, 0));
+        assert_eq!(step(28, true, 1200), (true, 2));
+        assert_eq!(step(32, false, 1500), (true, 0));
+        assert_eq!(step(36, false, 1700), (false, 0));
+        assert_eq!(step(56, false, 1800), (false, 1));
+    }
+
+    #[test]
+    fn pad_default_motion_remains_active_while_pressed() {
+        let settings = PadSettings { mode: PadMode::MousePointer, ..Default::default() };
+        let mut pad = TrackpadInput::default();
+        let mut press = PressState::default();
+        pad.update(&settings, true, &press, 0, 0);
+        press.update(PAD_PRESS_AREA, false);
+        let out = pad.update(&settings, true, &press, 400, -200);
+        assert_eq!((out.dx, out.dy), (4, 2));
+        press.update(PAD_PRESS_AREA, false);
+        let out = pad.update(&settings, true, &press, 800, -400);
+        assert_eq!((out.dx, out.dy), (5, 2));
+    }
+
+    #[test]
+    fn scroll_accumulates_small_steps_without_applying_the_pointer_click_guard() {
+        let settings = PadSettings {
+            mode: PadMode::ScrollWheel,
+            motion: PadMotionSettings { minimum_motion: 200, click_guard_ms: 80, ..Default::default() },
+            ..Default::default()
+        };
+        let mut pad = TrackpadInput::default();
+        let mut press = PressState::default();
+        assert_eq!(pad.update(&settings, true, &press, 0, 0).wheel, 0);
+        assert_eq!(pad.update(&settings, true, &press, 0, 140).wheel, 0);
+        press.update(PAD_PRESS_AREA, false);
+        let out = pad.update(&settings, true, &press, 0, 1000);
+        assert_ne!(out.wheel, 0);
+        assert_eq!(out.dx, 0);
     }
 
     #[test]

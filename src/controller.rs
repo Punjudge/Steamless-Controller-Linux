@@ -891,17 +891,17 @@ impl Slot {
         }
     }
 
-    fn pad_click(&mut self, left: bool) {
+    fn pad_click(&mut self, left: bool, gain_db: i8) {
         let side = if left { p::HAPTIC_SIDE_LEFT } else { p::HAPTIC_SIDE_RIGHT };
         self.last_pad_haptic[if left { 0 } else { 1 }] = Some(Instant::now());
-        self.write_out(&p::haptic_command_report(side, p::HAPTIC_COMMAND_CLICK));
+        self.write_out(&p::haptic_command_report(side, p::HAPTIC_COMMAND_CLICK, gain_db));
     }
 
     /// TickTrackpadMovement (0x14004c2c0): at most one tick per pad every
-    /// 50 ms (the time is taken before sending); then report 0x82 [side, 1, 0]
+    /// 50 ms (the time is taken before sending); then report 0x82 [side, 1, gain]
     /// (0x14004bc10). True only when the tick was written, so a skipped or
     /// failed tick keeps its distance and goes out on a later frame.
-    fn pad_tick(&mut self, left: bool) -> bool {
+    fn pad_tick(&mut self, left: bool, gain_db: i8) -> bool {
         let i = if left { 0 } else { 1 };
         let now = Instant::now();
         if self.last_pad_haptic[i].is_some_and(|t| now - t < PAD_HAPTIC_MIN_GAP) {
@@ -909,7 +909,7 @@ impl Slot {
         }
         self.last_pad_haptic[i] = Some(now);
         let side = if left { p::HAPTIC_SIDE_LEFT } else { p::HAPTIC_SIDE_RIGHT };
-        self.write_out(&p::haptic_command_report(side, p::HAPTIC_COMMAND_TICK))
+        self.write_out(&p::haptic_command_report(side, p::HAPTIC_COMMAND_TICK, gain_db))
     }
 
     fn release_held(&mut self, km: &Arc<Mutex<Option<UinputDevice>>>) {
@@ -1006,7 +1006,7 @@ impl Slot {
             if self.pending_click[side] {
                 self.pending_click[side] = false;
                 let s = if side == 0 { p::HAPTIC_SIDE_LEFT } else { p::HAPTIC_SIDE_RIGHT };
-                self.write_out(&p::haptic_command_report(s, p::HAPTIC_COMMAND_CLICK));
+                self.write_out(&p::haptic_command_report(s, p::HAPTIC_COMMAND_CLICK, 0));
             }
         }
         let due = self.last_rumble_sent.is_none_or(|t| now - t >= RUMBLE_PERIOD);
@@ -1073,8 +1073,8 @@ impl Slot {
         let lp = self.left_press.update(la, b5 & p::BTN_TP_LT_CLICK != 0);
         let rp = self.right_press.update(ra, b4 & p::BTN_TP_RT_CLICK != 0);
 
-        let lm = self.left_pad.update(&profile.left_pad, lt_touch, lp, lx, ly);
-        let rm = self.right_pad.update(&profile.right_pad, rt_touch, rp, rx, ry);
+        let lm = self.left_pad.update(&profile.left_pad, lt_touch, &self.left_press, lx, ly);
+        let rm = self.right_pad.update(&profile.right_pad, rt_touch, &self.right_press, rx, ry);
         for (side, m, area, mode) in [("left", &lm, la, profile.left_pad.mode),
                                       ("right", &rm, ra, profile.right_pad.mode)] {
             if let Some(j) = m.jump {
@@ -1263,25 +1263,37 @@ impl Slot {
         if n >= 28 {
             let r_dpad = profile.right_pad.is_dpad();
             let l_dpad = profile.left_pad.is_dpad();
+            let r_gain = profile.right_pad.movement_gain_db();
+            let l_gain = profile.left_pad.movement_gain_db();
             if r_dpad && self.prev_dirs[1] != 0 && right_dirs != 0 && self.prev_dirs[1] != right_dirs {
-                self.pad_tick(false);
+                if let Some(db) = r_gain {
+                    self.pad_tick(false, db);
+                }
             }
             if l_dpad && self.prev_dirs[0] != 0 && left_dirs != 0 && self.prev_dirs[0] != left_dirs {
-                self.pad_tick(true);
+                if let Some(db) = l_gain {
+                    self.pad_tick(true, db);
+                }
             }
-            let r_dist = !r_dpad && profile.right_pad.mode != PadMode::SingleButton;
-            let l_dist = !l_dpad && profile.left_pad.mode != PadMode::SingleButton;
+            let r_dist = r_gain.is_some() && !r_dpad && profile.right_pad.mode != PadMode::SingleButton;
+            let l_dist = l_gain.is_some() && !l_dpad && profile.left_pad.mode != PadMode::SingleButton;
             let mut rh = std::mem::take(&mut self.right_haptics);
-            let out_r = rh.update(rt_touch, rp, rx, ry, ra, r_dist, || self.pad_tick(false));
+            if r_gain.is_none() {
+                rh.clear_movement(rx, ry);
+            }
+            let out_r = rh.update(rt_touch, rp, rx, ry, ra, r_dist, || r_gain.is_some_and(|db| self.pad_tick(false, db)));
             self.right_haptics = rh;
             let mut lh = std::mem::take(&mut self.left_haptics);
-            let out_l = lh.update(lt_touch, lp, lx, ly, la, l_dist, || self.pad_tick(true));
-            self.left_haptics = lh;
-            if out_r.click {
-                self.pad_click(false);
+            if l_gain.is_none() {
+                lh.clear_movement(lx, ly);
             }
-            if out_l.click {
-                self.pad_click(true);
+            let out_l = lh.update(lt_touch, lp, lx, ly, la, l_dist, || l_gain.is_some_and(|db| self.pad_tick(true, db)));
+            self.left_haptics = lh;
+            if let Some(db) = profile.right_pad.click_haptic.gain_db().filter(|_| out_r.click) {
+                self.pad_click(false, db);
+            }
+            if let Some(db) = profile.left_pad.click_haptic.gain_db().filter(|_| out_l.click) {
+                self.pad_click(true, db);
             }
         }
 

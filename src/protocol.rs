@@ -91,8 +91,15 @@ pub fn rumble_report(left: u16, right: u16) -> [u8; 10] {
     b
 }
 
-pub fn haptic_command_report(side: u8, command: u8) -> [u8; 4] {
-    [OUT_HAPTIC_COMMAND, side, command, 0]
+pub fn haptic_command_report(side: u8, command: u8, gain_db: i8) -> [u8; 4] {
+    [OUT_HAPTIC_COMMAND, side, command, gain_db as u8]
+}
+
+#[cfg(test)]
+#[test]
+fn haptic_command_encodes_signed_gain() {
+    assert_eq!(haptic_command_report(HAPTIC_SIDE_LEFT, HAPTIC_COMMAND_TICK, -12), [0x82, 0, 1, 0xf4]);
+    assert_eq!(haptic_command_report(HAPTIC_SIDE_RIGHT, HAPTIC_COMMAND_CLICK, 0), [0x82, 1, 2, 0]);
 }
 
 #[inline]

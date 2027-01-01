@@ -348,12 +348,50 @@ pub const DIR_DOWN: u8 = 2;
 pub const DIR_LEFT: u8 = 4;
 pub const DIR_RIGHT: u8 = 8;
 
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum PadHapticStrength {
+    Off,
+    Low,
+    Medium,
+    High,
+    #[default]
+    Standard,
+}
+
+impl PadHapticStrength {
+    pub fn gain_db(self) -> Option<i8> {
+        match self {
+            Self::Off => None,
+            Self::Low => Some(-18),
+            Self::Medium => Some(-12),
+            Self::High => Some(-6),
+            Self::Standard => Some(0),
+        }
+    }
+}
+
+pub const PAD_MINIMUM_MOTION_MAX: u32 = 1500;
+pub const PAD_CLICK_GUARD_MAX_MS: u32 = 80;
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[serde(default)]
+pub struct PadMotionSettings {
+    pub minimum_motion: u32,
+    pub smoothing: bool,
+    pub click_guard_ms: u32,
+}
+
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Debug)]
 #[serde(default)]
 pub struct PadSettings {
     pub mode: PadMode,
     pub scroll_dir: ScrollDirection,
     pub speed: u32,
+    pub pointer_haptic: PadHapticStrength,
+    pub scroll_haptic: PadHapticStrength,
+    pub other_movement_haptic: PadHapticStrength,
+    pub click_haptic: PadHapticStrength,
+    pub motion: PadMotionSettings,
     pub click: Binding,
     /// The tap binding (called "touch" in the original's settings).
     pub touch: Binding,
@@ -370,6 +408,11 @@ impl Default for PadSettings {
             mode: PadMode::None,
             scroll_dir: ScrollDirection::Natural,
             speed: SCROLL_SPEED_DEFAULT,
+            pointer_haptic: PadHapticStrength::Standard,
+            scroll_haptic: PadHapticStrength::Standard,
+            other_movement_haptic: PadHapticStrength::Standard,
+            click_haptic: PadHapticStrength::Standard,
+            motion: PadMotionSettings::default(),
             click: Binding::NONE,
             touch: Binding::NONE,
             up: Binding::Action(Action::Up),
@@ -382,6 +425,13 @@ impl Default for PadSettings {
 }
 
 impl PadSettings {
+    pub fn movement_gain_db(&self) -> Option<i8> {
+        match self.mode {
+            PadMode::MousePointer => self.pointer_haptic,
+            PadMode::ScrollWheel => self.scroll_haptic,
+            _ => self.other_movement_haptic,
+        }.gain_db()
+    }
     pub fn is_dpad(&self) -> bool {
         self.mode == PadMode::DirectionalPad
     }
@@ -599,6 +649,8 @@ impl Settings {
 pub fn sanitize_profile(p: &mut Profile) {
     for pad in [&mut p.left_pad, &mut p.right_pad] {
         pad.speed = pad.speed.clamp(SCROLL_SPEED_MIN, SCROLL_SPEED_MAX);
+        pad.motion.minimum_motion = pad.motion.minimum_motion.min(PAD_MINIMUM_MOTION_MAX);
+        pad.motion.click_guard_ms = pad.motion.click_guard_ms.min(PAD_CLICK_GUARD_MAX_MS);
     }
     for t in [&mut p.left_trigger, &mut p.right_trigger] {
         t.press = clamp_trigger_press(t.press);
@@ -608,4 +660,66 @@ pub fn sanitize_profile(p: &mut Profile) {
         clamp_stick_range(&mut s.inner, &mut s.outer);
     }
     p.rumble = p.rumble.min(100);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn existing_pad_profiles_use_standard_haptics_and_unfiltered_motion() {
+        let profile: Profile = serde_json::from_str(
+            r#"{"left_pad":{"mode":"ScrollWheel"},"right_pad":{"mode":"MousePointer"},"rumble":74}"#,
+        ).unwrap();
+        for pad in [profile.left_pad, profile.right_pad] {
+            assert_eq!(pad.pointer_haptic, PadHapticStrength::Standard);
+            assert_eq!(pad.scroll_haptic, PadHapticStrength::Standard);
+            assert_eq!(pad.other_movement_haptic, PadHapticStrength::Standard);
+            assert_eq!(pad.click_haptic.gain_db(), Some(0));
+            assert_eq!(pad.motion, PadMotionSettings::default());
+        }
+        assert_eq!(profile.rumble, 74);
+    }
+
+    #[test]
+    fn haptics_persist_independently_for_each_pad_and_mode() {
+        let mut profile = Profile::default();
+        profile.left_pad.scroll_haptic = PadHapticStrength::Off;
+        profile.left_pad.pointer_haptic = PadHapticStrength::Low;
+        profile.right_pad.pointer_haptic = PadHapticStrength::Medium;
+        profile.right_pad.click_haptic = PadHapticStrength::High;
+        let stored = serde_json::to_string(&profile).unwrap();
+        let mut restored: Profile = serde_json::from_str(&stored).unwrap();
+        assert_eq!(restored, profile);
+        assert_eq!(restored.left_pad.movement_gain_db(), None);
+        assert_eq!(restored.right_pad.movement_gain_db(), Some(-12));
+        assert_eq!(restored.right_pad.click_haptic.gain_db(), Some(-6));
+        restored.left_pad.mode = PadMode::MousePointer;
+        assert_eq!(restored.left_pad.movement_gain_db(), Some(-18));
+    }
+
+    #[test]
+    fn game_profile_motion_round_trips_and_clamps() {
+        let mut settings = Settings::default();
+        let mut profile = Profile::default();
+        profile.right_pad.motion = PadMotionSettings {
+            minimum_motion: PAD_MINIMUM_MOTION_MAX + 1,
+            smoothing: true,
+            click_guard_ms: PAD_CLICK_GUARD_MAX_MS + 1,
+        };
+        settings.games.push(GameProfile {
+            name: "Test game".into(),
+            matcher: GameMatch::Program("game.exe".into()),
+            profile,
+        });
+        let mut restored: Settings = serde_json::from_str(&serde_json::to_string(&settings).unwrap()).unwrap();
+        restored.sanitize();
+        assert_eq!(restored.games[0].profile.right_pad.motion, PadMotionSettings {
+            minimum_motion: PAD_MINIMUM_MOTION_MAX,
+            smoothing: true,
+            click_guard_ms: PAD_CLICK_GUARD_MAX_MS,
+        });
+        assert_eq!(restored.default_profile.right_pad.motion, PadMotionSettings::default());
+        assert_eq!(restored.games[0].profile.left_pad.motion, PadMotionSettings::default());
+    }
 }
