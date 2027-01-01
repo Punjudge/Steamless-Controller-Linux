@@ -541,6 +541,12 @@ impl Default for PadHaptics {
 }
 
 impl PadHaptics {
+    pub fn clear_movement(&mut self, x: i16, y: i16) {
+        self.prev = (x, y);
+        self.accum = 0.0;
+        self.idle = 0;
+    }
+
     /// `tick_ok` asks the rate limiter whether a tick may go out now; it
     /// returns false when the previous waveform is still playing.
     #[allow(clippy::too_many_arguments)]

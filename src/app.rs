@@ -1001,6 +1001,25 @@ impl App {
                     ui.add(egui::Slider::new(&mut pad.speed, SCROLL_SPEED_MIN..=SCROLL_SPEED_MAX).suffix("%"));
                 });
             }
+            let strengths = [
+                (PadHapticStrength::Off, "Off"),
+                (PadHapticStrength::Low, "Low"),
+                (PadHapticStrength::Medium, "Medium"),
+                (PadHapticStrength::High, "High"),
+                (PadHapticStrength::Standard, "Standard"),
+            ];
+            let movement = match pad.mode {
+                PadMode::MousePointer => Some(("Pointer haptics", &mut pad.pointer_haptic)),
+                PadMode::ScrollWheel => Some(("Scroll haptics", &mut pad.scroll_haptic)),
+                PadMode::SingleButton => None,
+                _ => Some(("Movement haptics", &mut pad.other_movement_haptic)),
+            };
+            if let Some((label, strength)) = movement {
+                row(ui, label, |ui| choice(ui, &format!("{id}_movement_haptic"), strength, &strengths));
+            }
+            row(ui, "Click haptics", |ui| {
+                choice(ui, &format!("{id}_click_haptic"), &mut pad.click_haptic, &strengths);
+            });
             pad.mode
         };
         match mode {
